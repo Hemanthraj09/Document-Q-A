@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import threading
+import time
 import uuid
 from collections import OrderedDict
 from datetime import datetime, timezone
@@ -16,6 +17,7 @@ from pathlib import Path
 
 import chromadb
 import httpx
+import numpy as np
 import pymupdf
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, HTTPException, UploadFile
@@ -30,6 +32,7 @@ import analysis
 import learning
 import mastery
 import rag
+import rag_eval
 
 load_dotenv()
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -45,6 +48,12 @@ OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "phi3:latest")
 NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", "4096"))
 MAX_ANSWER_TOKENS = int(os.getenv("MAX_ANSWER_TOKENS", "768"))
 EMBED_DEVICE = os.getenv("EMBED_DEVICE", "cpu")
+RERANK_ENABLED = os.getenv("RERANK_ENABLED", "true").lower() in ("1", "true", "yes")
+RERANKER_MODEL = os.getenv("RERANKER_MODEL", rag.DEFAULT_RERANKER_MODEL)
+RERANK_CANDIDATES = int(os.getenv("RERANK_CANDIDATES", "15"))
+RERANK_LOCAL_ONLY = os.getenv("RERANK_LOCAL_ONLY", "false").lower() in ("1", "true", "yes")
+QUERY_REWRITE_MODE = os.getenv("QUERY_REWRITE_MODE", "auto").lower()
+QUERY_REWRITE_TIMEOUT = float(os.getenv("QUERY_REWRITE_TIMEOUT", "15"))
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_MB", "50")) * 1024 * 1024
 ALLOWED_ORIGINS = [o.strip() for o in os.getenv(
     "ALLOWED_ORIGINS", "http://localhost:8000,http://127.0.0.1:8000").split(",") if o.strip()]
@@ -56,15 +65,30 @@ HISTORY_MESSAGES = 10
 MAX_SESSIONS = 200
 MAX_PENDING_QUIZZES = 500
 
-app = FastAPI(title="Visual Document Q&A", version="5.0.0",
-              description="Local RAG with an evidence-backed concept graph, learning path and mastery tracking")
+app = FastAPI(title="Visual Document Q&A", version="5.1.0",
+              description="Production local RAG (query rewriting, hybrid search + reranking, evaluation metrics) "
+                          "with an evidence-backed concept graph, learning path and mastery tracking")
 app.add_middleware(CORSMiddleware, allow_origins=ALLOWED_ORIGINS, allow_methods=["*"], allow_headers=["*"])
 app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
 
 log.info("Loading embedding model all-MiniLM-L6-v2 on %s...", EMBED_DEVICE)
 embedder = SentenceTransformer("all-MiniLM-L6-v2", device=EMBED_DEVICE)
+
+
+def _embed_texts(texts: list[str]) -> np.ndarray:
+    return np.asarray(embedder.encode(texts, normalize_embeddings=True, show_progress_bar=False), dtype=np.float32)
+
+
+reranker = rag.create_reranker(
+    model_name=RERANKER_MODEL,
+    device=EMBED_DEVICE,
+    embed_fn=_embed_texts,
+    enabled=RERANK_ENABLED,
+    local_files_only=RERANK_LOCAL_ONLY,
+)
 chroma_client = chromadb.PersistentClient(path=str(CHROMA_DIR))
 mastery_store = mastery.MasteryStore(DATA_DIR / "mastery")
+metrics_store = rag_eval.MetricsStore(DATA_DIR / "metrics")
 
 documents: dict[str, dict] = {}
 hash_index: dict[str, str] = {}
@@ -164,6 +188,21 @@ class QuizRequest(BaseModel):
 
 class AnswerRequest(BaseModel):
     answer: str
+
+
+class EvalCaseRequest(BaseModel):
+    question: str
+    history: list[dict] = []
+    expected_pages: list[int] = []
+    expected_terms: list[str] = []
+    category: str = "custom"
+
+
+class EvaluateRequest(BaseModel):
+    cases: list[EvalCaseRequest] | None = None
+    k: int = RETRIEVE_K
+    modes: list[str] | None = None
+    use_llm_rewrite: bool = False
 
 
 # ==========================
@@ -352,6 +391,11 @@ def _analysis_payload(doc_id: str, state: dict) -> dict:
 # === Retrieval
 # ==========================
 
+def _known_terms(doc: dict) -> list[str]:
+    state = _analysis_cache.get(doc["doc_id"])
+    return [t["term"] for t in state["concepts"]["topics"]] if state else []
+
+
 def _bm25(doc: dict) -> rag.BM25:
     index = _bm25_cache.get(doc["doc_id"])
     if index is None:
@@ -360,22 +404,88 @@ def _bm25(doc: dict) -> rag.BM25:
     return index
 
 
-def _retrieve(doc: dict, query: str, k: int = RETRIEVE_K) -> list[dict]:
-    """Hybrid retrieval: dense (embeddings) and keyword (BM25) candidates fused with reciprocal rank fusion."""
+async def _transform_query(doc: dict, question: str, history: list[dict] | None = None,
+                           mode: str | None = None) -> rag.QueryPlan:
+    """Rewrite, expand, and/or decompose the user's question before it hits the retrieval indexes."""
+    effective_mode = (mode or QUERY_REWRITE_MODE).lower()
+    known_terms = _known_terms(doc)
+    if effective_mode in ("off", "none", "false", "0"):
+        return rag.build_query_plan(question, history, known_terms, mode="off")
+    bm25_hits = await run_in_threadpool(lambda: len(_bm25(doc).top(rag.tokenize(question), 3)))
+    llm_result = None
+    if rag.should_llm_rewrite(question, history, bm25_hits, effective_mode):
+        try:
+            prompt = rag.build_rewrite_prompt(question, history, known_terms)
+            raw = await _ollama_chat(
+                [{"role": "user", "content": prompt}],
+                fmt="json",
+                timeout=QUERY_REWRITE_TIMEOUT,
+                temperature=0,
+                num_predict=140,
+            )
+            llm_result = rag.parse_query_rewrite(raw)
+        except Exception as e:
+            log.info("LLM query rewrite unavailable, using deterministic rewrite: %s", _friendly_llm_error(e))
+    return rag.build_query_plan(question, history, known_terms, llm_result=llm_result, mode=effective_mode)
+
+
+def _retrieve(doc: dict, query: str, k: int = RETRIEVE_K, *,
+              query_plan: rag.QueryPlan | None = None,
+              mode: str = "hybrid_rerank") -> list[dict]:
+    """Two-stage retrieval: multi-query hybrid search (dense + BM25 -> weighted RRF) + reranking."""
     chunks = doc["chunks"]
+    if not chunks or k <= 0:
+        return []
     n = min(CANDIDATE_K, len(chunks))
-    result = _collection(doc).query(query_embeddings=[embedder.encode(query).tolist()], n_results=n)
-    dense = [int(i.split("_")[1]) for i in result["ids"][0]]
-    keyword = _bm25(doc).top(rag.tokenize(query), n)
-    fused = rag.reciprocal_rank_fusion([dense, keyword])[:k]
-    return [{
+    sub_queries = (query_plan.sub_queries if query_plan and query_plan.sub_queries else [query])
+    rerank_query = (query_plan.standalone if query_plan and query_plan.standalone else query)
+
+    use_dense = mode != "bm25"
+    use_bm25 = mode != "dense"
+    use_rerank = mode == "hybrid_rerank" and reranker is not None
+
+    rankings: list[list[int]] = []
+    weights: list[float] = []
+    best_dense: dict[int, int] = {}
+    best_keyword: dict[int, int] = {}
+
+    if use_dense:
+        q_embeddings = embedder.encode(sub_queries, show_progress_bar=False).tolist()
+        result = _collection(doc).query(query_embeddings=q_embeddings, n_results=n)
+        for q_idx, id_list in enumerate(result["ids"]):
+            dense = [int(i.split("_")[1]) for i in id_list]
+            rankings.append(dense)
+            weights.append(1.5 if q_idx == 0 and len(sub_queries) > 1 else 1.0)
+            for rank, idx in enumerate(dense, start=1):
+                if q_idx == 0 or idx not in best_dense:
+                    best_dense[idx] = min(best_dense.get(idx, rank), rank)
+
+    if use_bm25:
+        bm25_idx = _bm25(doc)
+        for q_idx, sq in enumerate(sub_queries):
+            keyword = bm25_idx.top(rag.tokenize(sq), n)
+            rankings.append(keyword)
+            weights.append(1.5 if q_idx == 0 and len(sub_queries) > 1 else 1.0)
+            for rank, idx in enumerate(keyword, start=1):
+                if q_idx == 0 or idx not in best_keyword:
+                    best_keyword[idx] = min(best_keyword.get(idx, rank), rank)
+
+    fused = rag.reciprocal_rank_fusion(rankings, weights=weights)
+    pool_size = min(max(RERANK_CANDIDATES, k), len(fused)) if use_rerank else min(k, len(fused))
+    candidates = [{
         "index": idx,
         "text": chunks[idx]["text"],
         "label": rag.source_label(chunks[idx], doc["kind"], idx),
         "page_start": chunks[idx]["page_start"] if doc["kind"] == "pdf" else None,
-        "dense_rank": dense.index(idx) + 1 if idx in dense else None,
-        "keyword_rank": keyword.index(idx) + 1 if idx in keyword else None,
-    } for idx, _ in fused]
+        "dense_rank": best_dense.get(idx),
+        "keyword_rank": best_keyword.get(idx),
+        "rrf_rank": rrf_rank,
+        "rrf_score": round(score, 5),
+    } for rrf_rank, (idx, score) in enumerate(fused[:pool_size], start=1)]
+
+    if use_rerank:
+        return rag.rerank_candidates(rerank_query, candidates, reranker, top_k=k)
+    return [{**c, "rerank_score": None, "reranked_by": None} for c in candidates[:k]]
 
 
 def _similarity(a: str, b: str) -> float:
@@ -479,7 +589,10 @@ async def health_check():
         pass
     return {"status": "healthy", "documents": len(documents), "ollama_url": OLLAMA_URL,
             "ollama_model": OLLAMA_MODEL, "ollama_reachable": reachable, "num_ctx": NUM_CTX,
-            "embed_device": EMBED_DEVICE}
+            "embed_device": EMBED_DEVICE, "reranker_enabled": RERANK_ENABLED,
+            "reranker_type": getattr(reranker, "name", None),
+            "reranker_model": getattr(reranker, "model_name", None),
+            "query_rewrite_mode": QUERY_REWRITE_MODE}
 
 
 @app.post("/upload-pdf")
@@ -619,7 +732,7 @@ def _chat_messages(doc: dict, session: dict, question: str, sources: list[dict])
 
 @app.post("/chat-stream")
 async def chat_stream(request: ChatRequest):
-    """Hybrid retrieval + streamed answer with page citations (SSE)."""
+    """Query transformation + hybrid retrieval with reranking + streamed cited answer + RAG metrics (SSE)."""
     doc = _get_doc(request.doc_id)
     question = request.question.strip()
     if not question:
@@ -636,25 +749,170 @@ async def chat_stream(request: ChatRequest):
 
         return _sse_response(small_talk())
 
-    sources = await run_in_threadpool(_retrieve, doc, question)
-    await run_in_threadpool(_record_question_exposure, doc, question)
+    t0 = time.perf_counter()
+    query_plan = await _transform_query(doc, question, session["messages"])
+    t_rewrite = time.perf_counter()
+    sources = await run_in_threadpool(_retrieve, doc, query_plan.standalone, RETRIEVE_K, query_plan=query_plan)
+    t_retrieve = time.perf_counter()
+    await run_in_threadpool(_record_question_exposure, doc, f"{question} {query_plan.standalone}")
     messages = _chat_messages(doc, session, question, sources)
+
+    source_fields = ("label", "text", "page_start", "dense_rank", "keyword_rank",
+                     "rrf_rank", "rerank_score", "reranked_by")
 
     async def generate():
         answer = []
+        errored = False
         try:
-            yield _sse({"sources": [{k: s[k] for k in ("label", "text", "page_start", "dense_rank", "keyword_rank")}
-                                    for s in sources]})
+            yield _sse({"query_transform": query_plan.to_dict()})
+            yield _sse({"sources": [{k: s[k] for k in source_fields} for s in sources]})
             async for token in _ollama_stream(messages):
                 answer.append(token)
                 yield _sse({"token": token})
         except Exception as e:
+            errored = True
             yield _sse({"error": _friendly_llm_error(e)})
         finally:
-            _remember(session, question, "".join(answer))
+            full_answer = "".join(answer)
+            _remember(session, question, full_answer)
+
+        if not errored and full_answer.strip():
+            t_end = time.perf_counter()
+            latency_ms = {
+                "rewrite": (t_rewrite - t0) * 1000.0,
+                "retrieval": (t_retrieve - t_rewrite) * 1000.0,
+                "generation": (t_end - t_retrieve) * 1000.0,
+                "total": (t_end - t0) * 1000.0,
+            }
+            try:
+                metrics = await run_in_threadpool(
+                    rag_eval.evaluate_rag_turn,
+                    question,
+                    query_plan.standalone,
+                    full_answer,
+                    sources,
+                    _embed_texts,
+                    query_plan.to_dict(),
+                    latency_ms,
+                )
+                await run_in_threadpool(metrics_store.record, doc["doc_id"], question, query_plan.standalone, metrics)
+                yield _sse({"metrics": metrics})
+            except Exception:
+                log.exception("Failed to compute online RAG metrics")
+
         yield _sse({"done": True, "session_id": session["id"]})
 
     return _sse_response(generate())
+
+
+# ==========================
+# === Endpoints: RAG evaluation
+# ==========================
+
+@app.get("/documents/{doc_id}/rag-metrics")
+def get_rag_metrics(doc_id: str):
+    """Rolling online RAG quality telemetry (faithfulness, relevance, citations, latency) for a document."""
+    _get_doc(doc_id)
+    return metrics_store.summary(doc_id)
+
+
+@app.post("/documents/{doc_id}/evaluate")
+async def evaluate_document_rag(doc_id: str, request: EvaluateRequest):
+    """Run an offline retrieval ablation benchmark (dense vs BM25 vs hybrid RRF vs rerank vs full RAG)."""
+    doc = _get_doc(doc_id)
+    k = max(1, min(20, request.k))
+    state = await run_in_threadpool(_analysis, doc)
+
+    if request.cases:
+        cases = [c.model_dump() for c in request.cases]
+    else:
+        cases = await run_in_threadpool(
+            rag_eval.build_document_eval_cases,
+            state["ctx"],
+            state["concepts"]["topics"],
+            state["path"],
+        )
+    if not cases:
+        raise HTTPException(status_code=422, detail="Not enough content in this document to generate evaluation cases.")
+
+    valid_modes = ("dense", "bm25", "hybrid_rrf", "hybrid_rerank", "production_rag")
+    modes = [m for m in (request.modes or list(valid_modes)) if m in valid_modes]
+    if not modes:
+        raise HTTPException(status_code=400, detail=f"Choose at least one valid mode: {', '.join(valid_modes)}")
+
+    results: dict[str, dict] = {}
+    by_category: dict[str, dict[str, dict]] = {}
+    per_case: list[dict] = []
+
+    gold_sets = [
+        rag_eval.relevant_chunk_ids(
+            doc["chunks"],
+            expected_pages=case.get("expected_pages"),
+            expected_terms=case.get("expected_terms"),
+            kind=doc["kind"],
+        )
+        for case in cases
+    ]
+
+    mode_rows: dict[str, list[dict]] = {m: [] for m in modes}
+    mode_latencies: dict[str, list[float]] = {m: [] for m in modes}
+    cat_rows: dict[str, dict[str, list[dict]]] = {m: {} for m in modes}
+
+    for idx, (case, relevant) in enumerate(zip(cases, gold_sets)):
+        if not relevant:
+            continue
+        case_entry = {
+            "id": case.get("id", f"case_{idx + 1}"),
+            "category": case.get("category", "custom"),
+            "question": case["question"],
+            "relevant_chunks": sorted(relevant),
+            "modes": {},
+        }
+        for mode in modes:
+            t_start = time.perf_counter()
+            plan = None
+            if mode == "production_rag":
+                plan = await _transform_query(
+                    doc,
+                    case["question"],
+                    case.get("history") or [],
+                    mode=("auto" if request.use_llm_rewrite else "heuristic"),
+                )
+                retrieved = await run_in_threadpool(
+                    _retrieve, doc, plan.standalone, k, query_plan=plan, mode="hybrid_rerank"
+                )
+            else:
+                retrieved = await run_in_threadpool(_retrieve, doc, case["question"], k, mode=mode)
+            elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+            retrieved_ids = [s["index"] for s in retrieved]
+            scores = rag_eval.evaluate_retrieval_query(retrieved_ids, relevant, k=k)
+            mode_rows[mode].append(scores)
+            mode_latencies[mode].append(elapsed_ms)
+            cat_rows[mode].setdefault(case_entry["category"], []).append(scores)
+            case_entry["modes"][mode] = {
+                **scores,
+                "retrieved_chunks": retrieved_ids,
+                "latency_ms": round(elapsed_ms, 2),
+                **({"standalone_query": plan.standalone, "strategy": plan.strategy} if plan else {}),
+            }
+        per_case.append(case_entry)
+
+    for mode in modes:
+        results[mode] = rag_eval.aggregate_retrieval_metrics(mode_rows[mode], mode_latencies[mode], k=k)
+        by_category[mode] = {
+            cat: rag_eval.aggregate_retrieval_metrics(rows, k=k)
+            for cat, rows in cat_rows[mode].items()
+        }
+
+    return {
+        "doc_id": doc_id,
+        "k": k,
+        "cases_evaluated": len(per_case),
+        "reranker_type": getattr(reranker, "name", None),
+        "results": results,
+        "by_category": by_category,
+        "per_case": per_case,
+    }
 
 
 # ==========================

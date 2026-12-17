@@ -44,11 +44,26 @@ with httpx.stream("POST", f"{BASE}/chat-stream", json={"question": "What is over
     for line in r.iter_lines():
         if line.startswith("data: "):
             event = json.loads(line[6:])
+            if "query_transform" in event and event["query_transform"].get("rewritten"):
+                print("  rewritten:", event["query_transform"]["standalone"])
             if "sources" in event:
-                print("  sources:", [s["label"] for s in event["sources"]])
+                print("  sources:", [(s["label"], s.get("rerank_score")) for s in event["sources"]])
             print(event.get("token", ""), end="", flush=True)
+            if "metrics" in event:
+                m = event["metrics"]
+                print(f"\n  rag metrics: overall={m['overall']} faithfulness={m['faithfulness']} "
+                      f"ans_rel={m['answer_relevance']} cite_prec={m['citation_precision']}")
             if "error" in event:
                 print("\n  error:", event["error"])
+
+section("RAG EVALUATION (ablation)")
+ev = httpx.post(f"{BASE}/documents/{doc_id}/evaluate", json={"k": 3}, timeout=120).json()
+print(f"  cases={ev['cases_evaluated']} reranker={ev['reranker_type']}")
+for mode, row in ev["results"].items():
+    print(f"  {mode:15s} hit={row['hit_rate']:.2f} mrr={row['mrr']:.2f} ndcg={row['ndcg']:.2f}")
+
+section("RAG METRICS SUMMARY")
+print(httpx.get(f"{BASE}/documents/{doc_id}/rag-metrics").json())
 
 section("QUIZ")
 quiz = httpx.post(f"{BASE}/documents/{doc_id}/quiz", json={}, timeout=120).json()

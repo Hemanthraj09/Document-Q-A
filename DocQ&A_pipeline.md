@@ -1,7 +1,7 @@
 # Visual Document Q&A — Pipeline Design
 
-> **Last updated:** 2026-10-10
-> **Version:** 5.0.0 — Evidence-backed concept graph, prerequisite learning path, mastery tracking
+> **Last updated:** 2026-12-18
+> **Version:** 5.1.0 — Production RAG (query rewriting, cross-encoder reranking, RAG evaluation metrics) + concept graph, learning path, mastery tracking
 
 ## Architecture Overview
 
@@ -11,8 +11,8 @@
 │   index.html     │     │                                                          │
 │                  │────▶│  Ingestion ─ PyMuPDF ─ clean_pages ─ chunk_pages ─ MiniLM │
 │  • Chat + cites  │     │                                         │                │
-│  • Concept map   │     │                                     ChromaDB  data/docs  │
-│  • Evidence      │◀SSE─│  Chat ─ dense top-20 + BM25 top-20 ─ RRF ─ top-5 ─ phi3   │
+│  • RAG metrics   │     │                                     ChromaDB  data/docs  │
+│  • Concept map   │◀SSE─│  Chat ─ Rewrite ─ Hybrid RRF ─ Rerank ─ top-5 ─ phi3 ─ Eval│
 │    drawer        │     │                                                          │
 │  • Learning path │◀────│  analysis.py ─ sections, sentences, composite score       │
 │  • Quiz          │◀SSE─│  LLM refine ─ digest ─ phi3 JSON ─ grounding ─ re-rank    │
@@ -38,14 +38,23 @@
 
 ---
 
-## 2. RAG Chat (`POST /chat-stream`)
+## 2. Production RAG Chat (`POST /chat-stream`)
 
 1. **Small talk** — only whole-message greetings/thanks get a canned reply; "Define overfitting" is answered normally.
-2. **Hybrid retrieval** — dense top-20 (Chroma) and BM25 top-20 (plural-folded tokens) fused with reciprocal rank fusion (k = 60); the best 5 go into the prompt. Fusion changes *which* chunks are used, not just their order.
-3. **Context** — each excerpt is labelled `[p. 4]` / `[pp. 4–5]` (or `[Excerpt n]` for text); the system prompt asks Lexo to cite those labels.
-4. **Budget** — `num_ctx = 4096`, `num_predict = 768`. History (last 10 messages, question + answer only) is trimmed so system + excerpts + history fit; otherwise Ollama would silently drop the start of the prompt, i.e. the system prompt.
-5. **Streaming** — SSE events: `sources` first, then `token`s, then `done`. Ollama errors (model not pulled, server down, timeouts) are turned into user-readable messages.
-6. **Exposure** — concepts named in the question are marked "explored" for mastery tracking.
+2. **Pre-index Query Transformation** (`rag.build_query_plan`, `QUERY_REWRITE_MODE=auto|always|heuristic|off`) — runs *before* ChromaDB/BM25 lookup:
+   - Conversational follow-ups with pronouns/ellipses are rewritten into standalone queries using recent chat turns and the document's concept map.
+   - Unambiguous document acronyms (*GD*, *NN*, *LR*) and long prefixes (*backprop*) are expanded to canonical document terms.
+   - Multi-question, comparative (*"Compare X and Y"*), and multi-concept queries are decomposed into up to 4 focused sub-queries.
+   - In `auto` mode, Ollama `phi3` (JSON mode, `temperature=0`, tight timeout) handles follow-ups, zero-BM25 vocabulary mismatches, and complex queries, falling back cleanly to the deterministic rewriter when Ollama is offline. For single-turn queries, the original wording is retained in the sub-query pool for monotonic recall.
+3. **Two-Stage Hybrid Retrieval + Reranking** — each sub-query retrieves top-20 dense (ChromaDB) and top-20 BM25 candidates, merged with weighted reciprocal rank fusion (`k = 60`, primary query weighted `1.5×`). The top-15 fused candidates are reranked by `cross-encoder/ms-marco-MiniLM-L-6-v2` on CPU (normalised via sigmoid; falls back automatically to offline sentence-level MaxSim + RRF prior if uncached/offline), selecting the best 5 excerpts.
+4. **Context & Budget** — each excerpt is labelled `[p. 4]` / `[pp. 4–5]` (or `[Excerpt n]` for text); `num_ctx = 4096`, `num_predict = 768`; history is trimmed so the system prompt is never truncated.
+5. **Streaming & Live RAG Evaluation** — SSE events: `query_transform` → `sources` (with `rerank_score`, `rrf_rank`, `dense_rank`, `keyword_rank`) → `token`s → `metrics` → `done`. After generation, `rag_eval.evaluate_rag_turn` computes Context Relevance, Faithfulness (claim-level grounding), Answer Relevance, and Citation Precision/Coverage/Support, persisting rolling telemetry to `data/metrics/{doc_id}.json`.
+6. **Exposure** — concepts named in the question or rewritten standalone query are marked "explored" for mastery tracking.
+
+### RAG Evaluation (`rag_eval.py`, `eval_rag.py`)
+- **Offline Retrieval Metrics:** `Hit@K`, `Recall@K`, `Precision@K`, `MRR`, `NDCG@K` (binary & graded), `Context Precision@K` (Average Precision), plus average & p95 latency.
+- **Generation & Grounding Metrics:** `Context Relevance`, `Faithfulness` (sentence-level embedding + lexical + numeric verification, refusal-aware), `Answer Relevance`, `Citation Precision / Coverage / Support`, plus optional Ollama LLM-as-judge (`build_llm_judge_prompt` / `parse_llm_judge`).
+- **Document-Grounded Ablation:** `POST /documents/{id}/evaluate` and `python eval_rag.py` auto-generate single-turn, multi-concept, and multi-turn follow-up test cases from any document's own concepts and prerequisite links (or accept custom JSON datasets) and benchmark `dense`, `bm25`, `hybrid_rrf`, `hybrid_rerank`, and `production_rag` side-by-side.
 
 ---
 
@@ -140,7 +149,9 @@ Questions are kept server-side until answered (the client never sees the referen
 | `/ingest` | POST | Ingest text / .txt |
 | `/analyze` | POST | Concepts, edges, learning path, mastery (`{doc_id}`) |
 | `/analyze-llm` | POST | LLM refinement (SSE) |
-| `/chat-stream` | POST | Hybrid RAG chat (SSE) |
+| `/chat-stream` | POST | Production RAG chat: rewrite + hybrid + rerank + live metrics (SSE) |
+| `/documents/{id}/rag-metrics` | GET | Rolling online RAG telemetry for a document |
+| `/documents/{id}/evaluate` | POST | Retrieval ablation benchmark on the document |
 | `/documents/{id}/concept` | GET | Concept evidence |
 | `/documents/{id}/relation` | GET | Link evidence |
 | `/documents/{id}/mastery` | GET | Mastery state |
